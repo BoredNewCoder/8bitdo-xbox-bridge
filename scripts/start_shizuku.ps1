@@ -8,8 +8,12 @@ $shieldIp = "192.168.1.162:5555"
 
 Write-Host "Connecting to Shield ($shieldIp)..."
 & $adb connect $shieldIp
+if ((& $adb -s $shieldIp get-state) -ne 'device') {
+    Write-Host "ERROR: the Shield is not connected (or this PC is not authorized on it). Nothing was started."
+    exit 1
+}
 
-$pathLine = & $adb shell pm path moe.shizuku.privileged.api
+$pathLine = & $adb -s $shieldIp shell pm path moe.shizuku.privileged.api
 if (-not $pathLine -or $pathLine -notmatch "^package:(.+)/base\.apk$") {
     Write-Host "ERROR: could not resolve Shizuku's installed apk path. Is it still installed?"
     exit 1
@@ -18,9 +22,9 @@ $appDir = $Matches[1]
 $starterPath = "$appDir/lib/arm64/libshizuku.so"
 
 Write-Host "Starting Shizuku via $starterPath ..."
-& $adb shell $starterPath
+& $adb -s $shieldIp shell $starterPath
 
 Write-Host ""
 Write-Host "Verifying shizuku_server is running under shell uid..."
-$psOutput = & $adb shell ps -A
+$psOutput = & $adb -s $shieldIp shell ps -A
 $psOutput | Out-String | Select-String "shizuku_server"

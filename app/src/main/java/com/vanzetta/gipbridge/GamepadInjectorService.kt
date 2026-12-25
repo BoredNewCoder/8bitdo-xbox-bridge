@@ -9,6 +9,7 @@ import android.view.InputEvent
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 private const val TAG = "GipInjector"
@@ -57,7 +58,6 @@ class GamepadInjectorService : IGamepadInjector.Stub() {
     private external fun nativeCloseUinput(fd: Int)
     private external fun nativeSendKey(fd: Int, code: Int, down: Boolean)
     private external fun nativeSendAxes(fd: Int, x: Int, y: Int, z: Int, rz: Int, gas: Int, brake: Int, hatX: Int, hatY: Int)
-    private external fun nativePollFF(fd: Int): Long
 
     companion object {
         init {
@@ -190,44 +190,53 @@ class GamepadInjectorService : IGamepadInjector.Stub() {
     // One poll thread per player slot — each uinput fd's FF events are independent, so a
     // single shared thread/flag (the original single-controller design) would only ever
     // service one player's rumble.
-    private val rumblePolling = BooleanArray(MAX_PLAYERS)
+    // One flag per worker, so restarting rumble can never revive an older worker still blocked in nativePollFF.
+    private val rumbleFlags = arrayOfNulls<AtomicBoolean>(MAX_PLAYERS)
     private val rumbleThreads = arrayOfNulls<Thread>(MAX_PLAYERS)
+
+    // Rumble does NOT use force feedback on the pretend controller: removing such a device can hang or crash
+    // this Shield's 4.9 kernel. Moonlight logs every rumble request, so this shell process reads that instead.
+    // RetroArch can't rumble this pad as a result (the user chose that, 2026-12-24).
+    private val rumbleProcesses = arrayOfNulls<Process>(MAX_PLAYERS)
 
     override fun startRumble(playerIndex: Int, callback: IRumbleCallback) {
         if (playerIndex !in 0 until MAX_PLAYERS) { Log.e(TAG, "startRumble: bad playerIndex=$playerIndex"); return }
-        val fd = uinputFds.getOrElse(playerIndex) { -1 }
-        if (fd < 0) { Log.e(TAG, "startRumble: no uinput device for player $playerIndex"); return }
-        if (rumblePolling[playerIndex]) return
-        rumblePolling[playerIndex] = true
-        rumbleThreads[playerIndex] = thread(name = "gip-ff-poll-p$playerIndex") {
-            while (rumblePolling[playerIndex]) {
-                val packed = nativePollFF(fd)
-                if (packed < 0) { Thread.sleep(50); continue }
-                val type = (packed ushr 60) and 0x3L
-                if (type == 0L) continue
-                val strong = (packed ushr 38) and 0xFFFFL
-                val weak = (packed ushr 22) and 0xFFFFL
-                val durationMs = (packed ushr 6) and 0xFFFFL
-                runCatching {
-                    if (type == 1L) {
-                        val strongPct = (strong * 100 / 65535).toInt()
-                        val weakPct = (weak * 100 / 65535).toInt()
-                        // ff_replay.length==0 means "play until stopped" in the real Linux FF
-                        // protocol — most game rumble effects don't rely on that and set a real
-                        // length, but fall back to a short pulse instead of literally forever
-                        // for the ones that do (an infinite rumble would be a real bug to ship).
-                        callback.onRumble(strongPct, weakPct, if (durationMs > 0) durationMs.toInt() else 200)
-                    } else {
-                        callback.onRumbleStop()
+        if (rumbleFlags[playerIndex]?.get() == true) return
+        val active = AtomicBoolean(true)
+        rumbleFlags[playerIndex] = active
+        rumbleThreads[playerIndex] = thread(name = "gip-rumble-p$playerIndex", isDaemon = true) {
+            val line = Regex("""^\s*(\d+\.\d+).*Rumble on gamepad \d+: ([0-9a-f]{4}) ([0-9a-f]{4})""")
+            // If logcat ends early, start it again for as long as this worker is wanted.
+            while (active.get()) {
+                var proc: Process? = null
+                try {
+                    val startSeconds = System.currentTimeMillis() / 1000.0
+                    proc = ProcessBuilder("logcat", "-v", "epoch", "-T", "1", "-s", "com.limelight.LimeLog:I")
+                        .redirectErrorStream(true).start()
+                    rumbleProcesses[playerIndex] = proc
+                    if (!active.get()) break
+                    proc.inputStream.bufferedReader().forEachLine { text ->
+                        val m = line.find(text) ?: return@forEachLine
+                        if (!active.get() || m.groupValues[1].toDouble() < startSeconds) return@forEachLine
+                        val strong = m.groupValues[2].toInt(16) * 100 / 65535
+                        val weak = m.groupValues[3].toInt(16) * 100 / 65535
+                        runCatching { if (strong > 0 || weak > 0) callback.onRumble(strong, weak, 0) else callback.onRumbleStop() }
+                            .onFailure { Log.e(TAG, "rumble callback failed: ${it.message}") }
                     }
-                }.onFailure { Log.e(TAG, "rumble callback failed: ${it.message}") }
+                } catch (e: Exception) {
+                    Log.e(TAG, "rumble reader failed: ${e.message}")
+                } finally {
+                    proc?.destroy() // always this worker's own process, never a newer worker's
+                }
+                if (active.get()) runCatching { Thread.sleep(2000) }
             }
         }
     }
 
     override fun stopRumble(playerIndex: Int) {
         if (playerIndex !in 0 until MAX_PLAYERS) return
-        rumblePolling[playerIndex] = false
+        rumbleFlags[playerIndex]?.set(false)
+        rumbleProcesses[playerIndex]?.destroy()
         rumbleThreads[playerIndex]?.interrupt()
         rumbleThreads[playerIndex] = null
     }

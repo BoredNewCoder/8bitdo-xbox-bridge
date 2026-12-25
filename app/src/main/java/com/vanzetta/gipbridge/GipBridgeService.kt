@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -30,6 +31,8 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import kotlin.concurrent.thread
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuBinderWrapper
+import rikka.shizuku.SystemServiceHelper
 
 private const val TAG = "GipBridge"
 private const val ACTION_USB_PERMISSION = "com.vanzetta.gipbridge.USB_PERMISSION"
@@ -40,6 +43,7 @@ private const val ACTION_TEST_NAV = "com.vanzetta.gipbridge.TEST_NAV"
 private const val SHIZUKU_PERMISSION_REQUEST_CODE = 4242
 private const val XBOX_LONG_PRESS_MS = 500L
 private const val INPUT_LOG_THROTTLE_MS = 200L
+private const val PAD_IDLE_MS = 60_000L
 private const val NOTIF_CHANNEL_ID = "gip_bridge_service"
 private const val NOTIF_ID = 1
 
@@ -78,10 +82,13 @@ class GipBridgeService : Service() {
         val gamepadQueue = java.util.concurrent.ArrayBlockingQueue<GamepadState>(1)
         var lastButtons = 0
         var lastInputLogAtMs = 0L
+        @Volatile var lastUsedMs = -PAD_IDLE_MS
         var lastSentLX = 0; var lastSentLY = 0
         var lastSentRX = 0; var lastSentRY = 0
         var lastSentLT = 0; var lastSentRT = 0
         var lastSentHatX = 0f; var lastSentHatY = 0f
+        var lastState: GamepadState? = null
+        @Volatile var resync = false // set when the virtual gamepad was recreated
         var seq = 0
         fun nextSeq(): Int { seq = (seq + 1) and 0xFF; if (seq == 0) seq = 1; return seq }
         // Per-session Xbox-button long-press state — each controller's Guide button is
@@ -111,14 +118,17 @@ class GipBridgeService : Service() {
         // noticeably gentler at the same value.
         val rumbleCallback = object : IRumbleCallback.Stub() {
             override fun onRumble(strongPercent: Int, weakPercent: Int, durationMs: Int) {
+                // An idle pad stays still: Moonlight also sends player 1 rumble here while another pad plays.
+                if (SystemClock.elapsedRealtime() - this@GipSession.lastUsedMs > PAD_IDLE_MS) return
                 pendingRumbleStop?.let { mainHandler.removeCallbacks(it) }
                 pendingRumbleStop = null
-                sendRumble(this@GipSession, strongPercent, weakPercent, if (durationMs > 0) durationMs else 200, GipMotor.RIGHT)
+                // 0.16: both main motors (strong->left, weak->right), long duration (0xFF tens)
+                sendRumble(this@GipSession, strongPercent, weakPercent, 2550, GipMotor.LEFT or GipMotor.RIGHT)
             }
             override fun onRumbleStop() {
                 pendingRumbleStop?.let { mainHandler.removeCallbacks(it) }
                 val stop = Runnable {
-                    sendRumble(this@GipSession, 0, 0, 0, GipMotor.RIGHT)
+                    sendRumble(this@GipSession, 0, 0, 0, GipMotor.LEFT or GipMotor.RIGHT)
                     pendingRumbleStop = null
                 }
                 pendingRumbleStop = stop
@@ -148,6 +158,7 @@ class GipBridgeService : Service() {
     @Volatile private var injector: IGamepadInjector? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var destroyed = false
     // Confirmed live: startActivity(ACTION_SETTINGS) from here gets silently blocked by
     // Android's background-activity-launch restriction ("Background activity start...
     // isCallingUidForeground: false") — a foreground Service has no visible window, so it
@@ -164,7 +175,7 @@ class GipBridgeService : Service() {
     // development (real bug hunted down live, cost real debugging time more than once).
     private val userServiceArgs = Shizuku.UserServiceArgs(
         ComponentName(BuildConfig.APPLICATION_ID, GamepadInjectorService::class.java.name)
-    ).daemon(false).processNameSuffix("injector").debuggable(false).version(2)
+    ).daemon(false).processNameSuffix("injector").debuggable(false).version(7)   // v0.13: AIDL grantUsbPermission* removed again (the grant now runs in the app via ShizukuBinderWrapper)
 
     private val userServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
@@ -176,15 +187,116 @@ class GipBridgeService : Service() {
             // normal startup ordering where sessions start after this fires.
             for (session in sessions) {
                 if (session == null) continue
-                runCatching { injector?.openDevice(session.playerIndex, session.deviceName) }
+                openUinputFor(session, "injector (re)connected")
+                session.resync = true
                 runCatching { injector?.startRumble(session.playerIndex, session.rumbleCallback) }
                     .onFailure { log("startRumble registration failed for player ${session.playerIndex}: ${it.message}") }
+            }
+            // v0.11: a controller that was attached while Shizuku was away could not be opened (no USB
+            // permission yet). Now that Shizuku is back, grant it through Shizuku and start its session.
+            for (device in usbManager.deviceList.values) {
+                val idx = controllerPlayerIndex(device)
+                if (idx < 0 || sessions[idx] != null || usbManager.hasPermission(device)) continue
+                if (grantUsbViaShizuku(device)) startGipSession(device, idx)
             }
         }
         override fun onServiceDisconnected(name: ComponentName) {
             injector = null
             log("Shizuku injector service disconnected.")
         }
+    }
+
+    // v0.11: (re)open the uinput virtual gamepad for one claimed controller and say loudly when it fails
+    // (a silent failure here left the controller "connected" but dead for the apps).
+    private fun openUinputFor(session: GipSession, why: String) {
+        val inj = injector
+        val n = session.playerIndex + 1
+        if (inj == null) { log("ERROR: cannot open uinput for player $n ($why): injector not connected"); return }
+        val ok = runCatching { inj.openDevice(session.playerIndex, session.deviceName) }
+            .onFailure { log("ERROR: uinput open threw for player $n ($why): ${it.message}") }
+            .getOrNull()
+        when (ok) {
+            true -> log("uinput open OK for player $n ($why)")
+            false -> log("ERROR: uinput open FAILED for player $n ($why): the injector could not open /dev/uinput")
+            null -> {}
+        }
+    }
+
+    // v0.11: Shizuku (re)appeared. Its binder can come back after Shizuku was stopped/restarted: rebind the injector
+    // (bindInjector force-unbinds the old connection first) and onServiceConnected then reopens uinput for every
+    // claimed controller. Named vals so onDestroy can remove them.
+    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
+        log("Shizuku binder received -> rebinding the injector service.")
+        setupShizuku()
+    }
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        injector = null
+        log("Shizuku binder DIED (Shizuku stopped?). Injector unavailable until it comes back; will rebind automatically.")
+    }
+
+    // v0.11: grant this app the USB permission through Shizuku (shell-UID injector calls
+    // IUsbManager.grantDevicePermission(device, myUid)), so no dialog is needed. False -> caller falls back to the dialog.
+    // IUsbManager$Stub.TRANSACTION_grantDevicePermission on Android 11 / API 30 (value 20 in the Shield's framework.jar, fingerprint
+    // NVIDIA/mdarcy/mdarcy:11/RQ1A.210105.003/7825230_4387.0822:user/release-keys). The field is a hidden API and is normally
+    // blocked for this app, so it is tried by reflection first and the hardcoded value is the fallback.
+    private fun usbGrantTransactionCode(): Int {
+        val fromField = runCatching {
+            Class.forName("android.hardware.usb.IUsbManager\$Stub")
+                .getDeclaredField("TRANSACTION_grantDevicePermission").also { it.isAccessible = true }.getInt(null)
+        }.getOrNull()
+        if (fromField != null && fromField != 20) log("NOTE: TRANSACTION_grantDevicePermission read from this system = $fromField (expected 20 on the Shield's Android 11)")
+        return fromField ?: 20
+    }
+
+    private fun grantUsbViaShizuku(device: UsbDevice): Boolean {
+        // A controller this app never had access to goes through Android's own box first.
+        if (!UsbAccess.approved(this, device)) return false
+        // v0.13: the call is made from THIS (app) process through Shizuku's binder wrapper. The wrapper forwards the raw
+        // transaction to system_server with shell identity (holds MANAGE_USB), so only system_server unparcels the
+        // UsbDevice, like a normal requestPermission. In 0.11/0.12 the shell-uid injector process had to unparcel a
+        // UsbDevice itself and Android 11's UsbDevice constructor refuses that there (IllegalArgumentException).
+        if (!Shizuku.pingBinder()) { log("Shizuku USB grant skipped for ${device.deviceName}: Shizuku not running"); return false }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            log("Shizuku USB grant skipped for ${device.deviceName}: Shizuku permission not granted to this app yet"); return false
+        }
+        var ok = false
+        try {
+            log("Shizuku USB grant: calling IUsbManager.grantDevicePermission(${device.deviceName}, uid ${android.os.Process.myUid()}) via ShizukuBinderWrapper (raw transact)")
+            val usbBinder = SystemServiceHelper.getSystemService("usb")
+            if (usbBinder == null) throw IllegalStateException("SystemServiceHelper.getSystemService(\"usb\") returned null")
+            val wrapped = ShizukuBinderWrapper(usbBinder)
+            // v0.14: raw binder transaction instead of reflection (Android 11 hidden-API rules blocked getMethod on
+            // IUsbManager in 0.13). The parcel is exactly what the Android 11 IUsbManager$Stub$Proxy.grantDevicePermission
+            // writes (read from the Shield's own framework.jar, build RQ1A.210105.003): interface token, int 1 (non-null
+            // marker) + UsbDevice.writeToParcel(data, 0), then the uid, transact code 20, flags 0, reply.readException().
+            val code = usbGrantTransactionCode()
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken("android.hardware.usb.IUsbManager")
+                data.writeInt(1)
+                device.writeToParcel(data, 0)
+                data.writeInt(android.os.Process.myUid())
+                val sent = wrapped.transact(code, data, reply, 0)
+                log("Shizuku USB grant: transact(code=$code) returned $sent")
+                reply.readException()   // throws if system_server refused (SecurityException etc.)
+                ok = sent
+            } finally {
+                data.recycle(); reply.recycle()
+            }
+        } catch (t: Throwable) {
+            var c: Throwable = t
+            while (c is java.lang.reflect.InvocationTargetException && c.cause != null) c = c.cause!!
+            Log.e(TAG, "Shizuku USB grant threw for ${device.deviceName}", t)
+            log("Shizuku USB grant threw for ${device.deviceName}: ${c.javaClass.name}: ${c.message} (outer ${t.javaClass.name}) " +
+                "[${c.stackTrace.take(4).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }}]")
+        }
+        if (ok && usbManager.hasPermission(device)) {
+            log("USB permission granted through Shizuku for ${device.deviceName}")
+            return true
+        }
+        log("Shizuku USB grant did not work for ${device.deviceName} (grant=$ok hasPermission=${usbManager.hasPermission(device)}); falling back to the permission dialog.")
+        return false
     }
 
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
@@ -309,25 +421,26 @@ class GipBridgeService : Service() {
         }
     }
 
+    // All four require DUMP from the sender: adb shell holds it, ordinary apps do not.
     private fun registerTestReceivers() {
         val testRumbleFilter = IntentFilter(ACTION_TEST_RUMBLE)
         val testSelectHoldFilter = IntentFilter(ACTION_TEST_SELECT_HOLD)
         val testNavFilter = IntentFilter(ACTION_TEST_NAV)
         val testEnableRumbleFilter = IntentFilter("com.vanzetta.gipbridge.TEST_ENABLE_RUMBLE")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(testRumbleReceiver, testRumbleFilter, Context.RECEIVER_NOT_EXPORTED)
-            registerReceiver(testSelectHoldReceiver, testSelectHoldFilter, Context.RECEIVER_NOT_EXPORTED)
-            registerReceiver(testNavReceiver, testNavFilter, Context.RECEIVER_NOT_EXPORTED)
-            registerReceiver(testEnableRumbleReceiver, testEnableRumbleFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(testRumbleReceiver, testRumbleFilter, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED)
+            registerReceiver(testSelectHoldReceiver, testSelectHoldFilter, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED)
+            registerReceiver(testNavReceiver, testNavFilter, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED)
+            registerReceiver(testEnableRumbleReceiver, testEnableRumbleFilter, android.Manifest.permission.DUMP, null, Context.RECEIVER_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(testRumbleReceiver, testRumbleFilter)
+            registerReceiver(testRumbleReceiver, testRumbleFilter, android.Manifest.permission.DUMP, null)
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(testSelectHoldReceiver, testSelectHoldFilter)
+            registerReceiver(testSelectHoldReceiver, testSelectHoldFilter, android.Manifest.permission.DUMP, null)
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(testNavReceiver, testNavFilter)
+            registerReceiver(testNavReceiver, testNavFilter, android.Manifest.permission.DUMP, null)
             @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(testEnableRumbleReceiver, testEnableRumbleFilter)
+            registerReceiver(testEnableRumbleReceiver, testEnableRumbleFilter, android.Manifest.permission.DUMP, null)
         }
     }
 
@@ -393,7 +506,8 @@ class GipBridgeService : Service() {
         if (BuildConfig.DEBUG) registerTestReceivers()
 
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
-        Shizuku.addBinderReceivedListenerSticky { setupShizuku() }
+        Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
+        Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
 
         val c2 = if (DeviceConfig.controller2Configured(this))
             "controller 2 (vid=${DeviceConfig.controller2Vid(this)} pid=${DeviceConfig.controller2Pid(this)})"
@@ -406,7 +520,11 @@ class GipBridgeService : Service() {
         findAndConnectExisting()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // A plug-in while the service is already running arrives here (from UsbAttachActivity).
+        if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) usbAttachReceiver.onReceive(this, intent)
+        return START_STICKY
+    }
 
     private fun startInForeground() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -449,14 +567,38 @@ class GipBridgeService : Service() {
         // On a real attach the system grants permission when it launches MainActivity for the
         // saved default, but this receiver can run first. Give that grant a moment to land
         // before showing the dialog, otherwise the prompt appears on every attach.
-        mainHandler.postDelayed({ requestPermissionNow(device) }, PERMISSION_GRACE_MS)
+        mainHandler.postDelayed({
+            val current = if (destroyed) null else usbManager.deviceList[device.deviceName]
+            if (current != null && current.deviceId == device.deviceId) requestPermissionNow(current)
+        }, PERMISSION_GRACE_MS)
     }
+
+    private val accessRetries = HashMap<Int, Int>()
 
     private fun requestPermissionNow(device: UsbDevice) {
         if (usbManager.hasPermission(device)) {
             val playerIndex = controllerPlayerIndex(device)
             if (isHeadset(device)) startG733Session(device) else if (playerIndex >= 0) startGipSession(device, playerIndex)
             return
+        }
+        // v0.11: try the silent Shizuku grant first, the dialog below is only the fallback.
+        if (grantUsbViaShizuku(device)) {
+            val playerIndex = controllerPlayerIndex(device)
+            if (isHeadset(device)) startG733Session(device) else if (playerIndex >= 0) startGipSession(device, playerIndex)
+            return
+        }
+        // Approved before: Shizuku can take a while to appear after a reboot, so keep trying before showing any box.
+        if (UsbAccess.approved(this, device)) {
+            val tries = (accessRetries[device.deviceId] ?: 0) + 1
+            accessRetries[device.deviceId] = tries
+            // While Shizuku is away, keep waiting rather than showing a box for an approved controller.
+            if (tries <= 30 || !Shizuku.pingBinder()) {
+                mainHandler.postDelayed({
+                    val current = if (destroyed) null else usbManager.deviceList[device.deviceName]
+                    if (current != null && current.deviceId == device.deviceId) requestPermissionNow(current)
+                }, 2_000L)
+                return
+            }
         }
         // Confirmed live: requesting permission while nothing is in the foreground (TV
         // screensaver active) can leave the request permanently stuck with no dialog ever
@@ -494,6 +636,7 @@ class GipBridgeService : Service() {
     }
 
     private fun startGipSession(device: UsbDevice, playerIndex: Int) {
+        if (usbManager.hasPermission(device)) UsbAccess.remember(this, device)
         if (sessions[playerIndex] != null) { log("Player ${playerIndex + 1} session already running, ignoring duplicate start."); return }
         // Real model name resolved immediately from the standard Android USB device
         // descriptor (device.vendorId/productId) — no need to wait for the GIP-level
@@ -526,7 +669,7 @@ class GipBridgeService : Service() {
 
         val connection: UsbDeviceConnection? = usbManager.openDevice(device)
         if (connection == null) { log("ERROR: openDevice failed"); return }
-        if (!connection.claimInterface(iface, true)) { log("ERROR: claimInterface failed"); return }
+        if (!connection.claimInterface(iface, true)) { log("ERROR: claimInterface failed"); connection.close(); return }
 
         // xone's wired driver explicitly re-asserts interface 1 (audio) alt-setting 0 —
         // "mandatory for certain third party devices" per their own comment — even though
@@ -552,7 +695,7 @@ class GipBridgeService : Service() {
         session.running = true
         sessions[playerIndex] = session
 
-        runCatching { injector?.openDevice(playerIndex, session.deviceName) }
+        openUinputFor(session, "session start")
         runCatching { injector?.startRumble(playerIndex, session.rumbleCallback) }
             .onFailure { log("startRumble registration failed for player ${playerIndex + 1}: ${it.message}") }
 
@@ -563,6 +706,8 @@ class GipBridgeService : Service() {
     private fun stopGipSession(playerIndex: Int) {
         val session = sessions[playerIndex] ?: return
         session.running = false
+        mainHandler.removeCallbacks(session.xboxLongPressRunnable)
+        session.pendingRumbleStop?.let { mainHandler.removeCallbacks(it) }
         session.readerThread?.join(500)
         session.injectorThread?.join(500)
         runCatching { session.connection?.close() }
@@ -572,9 +717,14 @@ class GipBridgeService : Service() {
 
     private fun gipInjectLoop(session: GipSession) {
         while (session.running) {
-            val state = runCatching {
+            val polled = runCatching {
                 session.gamepadQueue.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS)
-            }.getOrNull() ?: continue
+            }.getOrNull()
+            // New virtual gamepad: forget what was "already sent" (hat 2f never matches) and replay the current state.
+            val resync = session.resync
+            if (resync) { session.resync = false; session.lastButtons = 0; session.lastSentHatX = 2f }
+            val state = polled ?: (if (resync) session.lastState else null) ?: continue
+            session.lastState = state
             runCatching { injectGamepadState(session, state) }
                 .onFailure { log("inject failed for player ${session.playerIndex + 1}: ${it.message}") }
         }
@@ -660,6 +810,11 @@ class GipBridgeService : Service() {
                         }
                     } else if (inputPacketsSeen <= 2) {
                         log("INPUT #$inputPacketsSeen idle (${payload.size}B) (player ${pi + 1})")
+                    }
+                    if (state != null && (state.buttons != 0 || state.triggerLeft > 50 || state.triggerRight > 50 ||
+                            kotlin.math.abs(state.stickLeftX) > 8000 || kotlin.math.abs(state.stickLeftY) > 8000 ||
+                            kotlin.math.abs(state.stickRightX) > 8000 || kotlin.math.abs(state.stickRightY) > 8000)) {
+                        session.lastUsedMs = SystemClock.elapsedRealtime()
                     }
                     if (state != null) {
                         session.gamepadQueue.poll() // drop any stale unconsumed state, keep only latest
@@ -831,6 +986,7 @@ class GipBridgeService : Service() {
     @Volatile private var g733AnnouncePending = false
 
     private fun startG733Session(device: UsbDevice) {
+        if (usbManager.hasPermission(device)) UsbAccess.remember(this, device)
         if (g733Running) { log("G733 session already running, ignoring duplicate start."); return }
 
         val hidIface: UsbInterface? = (0 until device.interfaceCount)
@@ -851,7 +1007,7 @@ class GipBridgeService : Service() {
 
         val connection = usbManager.openDevice(device)
         if (connection == null) { log("G733: openDevice failed"); return }
-        if (!connection.claimInterface(hidIface, true)) { log("G733: claimInterface failed"); return }
+        if (!connection.claimInterface(hidIface, true)) { log("G733: claimInterface failed"); connection.close(); return }
 
         g733Connection = connection
         g733HidIface = hidIface
@@ -1019,6 +1175,8 @@ class GipBridgeService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         for (i in sessions.indices) stopGipSession(i)
         stopG733Session()
         runCatching { unregisterReceiver(usbPermissionReceiver) }
@@ -1028,6 +1186,8 @@ class GipBridgeService : Service() {
         runCatching { injector?.destroy() }
         runCatching { Shizuku.unbindUserService(userServiceArgs, userServiceConnection, true) }
         runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener) }
+        runCatching { Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener) }
+        runCatching { Shizuku.removeBinderDeadListener(shizukuBinderDeadListener) }
         super.onDestroy()
     }
 }

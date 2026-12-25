@@ -7,6 +7,18 @@ on Android TV / Google TV devices (built and tested on an NVIDIA Shield TV Pro) 
 Also includes an optional bonus: turns off the RGB lighting on a **Logitech G733**
 wireless headset's Lightspeed USB dongle, no G HUB required.
 
+## Changes in 0.20 (since 0.10)
+
+- **Rumble no longer uses force feedback on the virtual gamepad.** Removing such a device can hang or crash the Shield's 4.9 kernel. Rumble is now taken from Moonlight's log, so it works with Moonlight streams only. **RetroArch and other apps cannot rumble this controller.** It drives both main motors, and a controller left untouched for 60 seconds stays still.
+- Plugging in no longer opens the app, and the bridge now starts after a reboot.
+- With Shizuku running, USB access to a device you approved before (controller or G733) is restored without the permission box.
+- If Shizuku is stopped and started again, the bridge reconnects and recreates the gamepad, and logs an error if that fails.
+- Fixes for unclosed USB connections and for delayed tasks left running after unplug or shutdown.
+- The debug test broadcasts now require the `DUMP` permission, so ordinary apps cannot send them.
+- `scripts/start_shizuku.ps1` stops with an error if the device is not connected, and always targets that device.
+
+**RetroArch tip:** RetroArch 1.22.2 on the Shield ignores a controller first used after a game is already running. Start the game with the controller you will play with.
+
 ## Why this exists
 
 This controller is licensed as an official Xbox accessory, which means it speaks
@@ -27,15 +39,10 @@ that same wire protocol as an Android USB Host API client, then uses
 - Xbox/Guide button: short press → Home, hold ~500ms → Settings (opened via a real `am
   start` call from the Shizuku shell-UID process — a plain `Context.startActivity()` from
   the app itself gets silently blocked by Android's background-activity-launch restriction)
-- **Real rumble/force-feedback support**, including in emulators (e.g. RetroArch) — a real
-  Linux `uinput` virtual gamepad is created from the Shizuku shell-UID process (buttons,
-  axes, and force-feedback all through one real Android `InputDevice`, not synthetic
-  injection), so anything that calls `InputDevice.getVibrator()` — including RetroArch's
-  own Android rumble path — routes through to the real controller motors over the existing
-  GIP connection. Configurable in-app: on/off toggle + strength (10% steps) under
-  **Configure Devices**. The two GIP trigger motors (impulse triggers) aren't reachable this
-  way since the standard Linux `FF_RUMBLE` effect only carries two channels (main
-  strong/weak) — real games can't address them, only this app's own manual test can
+- **Rumble in Moonlight streams** — the Shizuku shell-UID process reads Moonlight's rumble
+  requests from its log and sends them to the controller's two main motors over the GIP
+  connection. Configurable in-app: on/off toggle + strength (10% steps) under
+  **Configure Devices**. Trigger motors are not driven by games.
 - System-wide input injection via a real uinput device (works in any app, not just this
   one's own UI) — see "Rumble/input architecture" below for why this replaced the earlier
   `InputManager.injectInputEvent`-based approach
@@ -62,14 +69,17 @@ that same wire protocol as an Android USB Host API client, then uses
 
 ## What doesn't work
 
+- Rumble in RetroArch or any app other than Moonlight (the virtual gamepad has no force
+  feedback, see "Changes in 0.20").
 - The 8BitDo-proprietary **Star** button produces zero USB packets over the wired
   connection — appears to be firmware-local only, not exposed over USB at all.
-- The G733's USB permission dialog **cannot be made persistent** across a full device
-  reboot. Android deliberately never persists USB permission grants for devices that
+- Android itself does not keep the G733's USB permission across a full device
+  reboot (with Shizuku running, the app restores it, see "Changes in 0.20"). Android deliberately never persists USB permission grants for devices that
   report audio-capture capability (this headset has a mic) — confirmed by inspecting
   `adb shell dumpsys usb`'s live permission store, which only ever retains the grant for
   the non-audio 8BitDo controller. This is a privacy protection, not a bug, and there's no
-  legitimate way around it. One tap after a reboot, and it's done until the next reboot.
+  way to make Android save it. Without Shizuku: one tap after a reboot, and it's done until
+  the next reboot.
 - Rarely, unplugging and replugging a device a **second** time within the same app session
   (without the app being restarted in between) can leave the permission request stuck with
   no dialog ever shown. Looks like an Android-level throttle on repeated permission
@@ -116,21 +126,19 @@ that same wire protocol as an Android USB Host API client, then uses
 
 ## Rumble/input architecture
 
-Buttons, sticks, and rumble all go through one real Linux `uinput` virtual gamepad, created
+Buttons and sticks go through one real Linux `uinput` virtual gamepad, created
 by the Shizuku shell-UID process (`GamepadInjectorService`, native code in
 `app/src/main/cpp/uinput_gamepad.c`) — not through `InputManager.injectInputEvent`. That
-earlier synthetic-injection approach worked fine for buttons/sticks but had no path to
-rumble at all: apps that check which real `InputDevice` a button event came from (RetroArch
-included) see synthetic injected events as device id `-1`, a sentinel most rumble code paths
-explicitly skip. A real uinput device gives buttons/axes/FF a real device id everything can
+earlier synthetic-injection approach worked fine for buttons/sticks, but apps that check which real `InputDevice` a button event came from (RetroArch
+included) see synthetic injected events as device id `-1`. A real uinput device gives
+buttons/axes a real device id everything can
 see, at the cost of needing correct raw evdev button/axis codes instead of Android's
 higher-level `KeyEvent`/`MotionEvent` constants.
 
 GIP rumble packets (`buildRumblePayload` in `GipProtocol.kt`) are built from `xone`'s real
 driver struct (`struct gip_gamepad_pkt_rumble`, `driver/gamepad.c`) and sent over the
-existing GIP USB connection whenever the uinput device receives a real Linux force-feedback
-upload/play event, polled off the same fd the device was created on
-(`nativePollFF` in `uinput_gamepad.c`).
+existing GIP USB connection whenever Moonlight logs a rumble request. The uinput device
+deliberately advertises no force feedback.
 
 **Known Android-TV-specific quirk worth knowing if you fork this for other hardware:** this
 device's vendor/product ID (`0x045e`/`0x02fd`, chosen to read as a real Xbox controller to
@@ -151,7 +159,8 @@ finding the toggle was just off). `sendRumble()` logs `"rumble disabled in setti
 skipping"` on every attempt when this is the cause — check logcat for that line before
 anything else.
 
-Two more settings that live in **RetroArch's own config**, not this app, can each
+The two RetroArch settings below applied up to 0.10. Since 0.20 RetroArch cannot rumble this
+controller at all. They are kept for history: each could
 independently kill rumble with zero visible error — if RetroArch is ever reinstalled, has
 its data wiped, or a config gets reset, check these next:
 
@@ -256,8 +265,9 @@ checkbox and just tapping OK can still leave you stuck later — see the sleep/w
 Once every device has been accepted with "Always open" checked, GIP Bridge auto-launches
 whenever a controller is plugged in, the device wakes from sleep, or the device boots —
 binds to Shizuku automatically, no further interaction needed — except the G733's
-permission dialog specifically, which Android refuses to persist across a reboot no matter
-what (see "What doesn't work" for why).
+permission dialog specifically, which Android refuses to persist across a reboot which Android
+does not save across a reboot (see "What doesn't work" for why; with Shizuku running, the app
+restores it).
 
 ## Using different hardware
 

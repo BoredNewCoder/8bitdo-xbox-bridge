@@ -91,7 +91,7 @@ Java_com_vanzetta_gipbridge_GamepadInjectorService_nativeOpenUinput(JNIEnv *env,
 
     // Deliberately blocking (no O_NONBLOCK): nativePollFF() below relies on read() blocking
     // until the kernel has an FF upload/erase/play event, instead of a busy-poll loop.
-    int fd = open("/dev/uinput", O_RDWR);
+    int fd = open("/dev/uinput", O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         LOGE("open /dev/uinput failed: %s", strerror(errno));
         (*env)->ReleaseStringUTFChars(env, jname, name);
@@ -100,7 +100,7 @@ Java_com_vanzetta_gipbridge_GamepadInjectorService_nativeOpenUinput(JNIEnv *env,
 
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     ioctl(fd, UI_SET_EVBIT, EV_ABS);
-    ioctl(fd, UI_SET_EVBIT, EV_FF);
+    // No EV_FF on purpose (2026-12-24): removing a force-feedback uinput device can crash this kernel.
     ioctl(fd, UI_SET_EVBIT, EV_SYN);
 
     static const int buttons[] = {
@@ -116,7 +116,6 @@ Java_com_vanzetta_gipbridge_GamepadInjectorService_nativeOpenUinput(JNIEnv *env,
         ioctl(fd, UI_SET_ABSBIT, absAxes[i]);
     }
 
-    ioctl(fd, UI_SET_FFBIT, FF_RUMBLE);
 
     struct uinput_user_dev dev;
     memset(&dev, 0, sizeof(dev));
@@ -125,7 +124,7 @@ Java_com_vanzetta_gipbridge_GamepadInjectorService_nativeOpenUinput(JNIEnv *env,
     dev.id.vendor = 0x045e;  // Xbox-style vendor — matches what apps expect from a GIP pad
     dev.id.product = 0x02fd;
     dev.id.version = 1;
-    dev.ff_effects_max = MAX_FF_EFFECTS;
+    dev.ff_effects_max = 0;
 
     dev.absmin[ABS_X] = -32768; dev.absmax[ABS_X] = 32767;
     dev.absmin[ABS_Y] = -32768; dev.absmax[ABS_Y] = 32767;

@@ -11,8 +11,8 @@ android {
         applicationId = "com.vanzetta.gipbridge"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "0.10"
+        versionCode = 20
+        versionName = "0.20"
         ndk {
             // Shield TV Pro is arm64 — no need to ship other ABIs.
             abiFilters += "arm64-v8a"
