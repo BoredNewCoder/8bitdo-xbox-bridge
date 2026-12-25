@@ -7,6 +7,11 @@ on Android TV / Google TV devices (built and tested on an NVIDIA Shield TV Pro) 
 Also includes an optional bonus: turns off the RGB lighting on a **Logitech G733**
 wireless headset's Lightspeed USB dongle, no G HUB required.
 
+## New in 0.22
+
+- A steady rumble no longer stops after about 2.5 seconds: it is sent again until the game says stop (60 s safety limit).
+- The bridge starts again by itself after an app update.
+
 ## Changes in 0.20 (since 0.10)
 
 - **Rumble no longer uses force feedback on the virtual gamepad.** Removing such a device can hang or crash the Shield's 4.9 kernel. Rumble is now taken from Moonlight's log, so it works with Moonlight streams only. **RetroArch and other apps cannot rumble this controller.** It drives both main motors, and a controller left untouched for 60 seconds stays still.

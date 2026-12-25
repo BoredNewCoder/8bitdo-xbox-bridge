@@ -44,6 +44,8 @@ private const val SHIZUKU_PERMISSION_REQUEST_CODE = 4242
 private const val XBOX_LONG_PRESS_MS = 500L
 private const val INPUT_LOG_THROTTLE_MS = 200L
 private const val PAD_IDLE_MS = 60_000L
+private const val RUMBLE_REFRESH_MS = 2_000L
+private const val RUMBLE_MAX_MS = 60_000L
 private const val NOTIF_CHANNEL_ID = "gip_bridge_service"
 private const val NOTIF_ID = 1
 
@@ -104,6 +106,9 @@ class GipBridgeService : Service() {
         }
         var lastLoggedRumbleState: Triple<Int, Int, Int>? = null
         var pendingRumbleStop: Runnable? = null
+        // One rumble packet lasts 2.55 s at most, and Moonlight only logs changes, so a steady
+        // rumble is sent again until the stop arrives (or the safety limit is reached).
+        var rumbleRefresh: Runnable? = null
         // durationMs is currently always 0 from GamepadInjectorService (ff_replay.length
         // parsing deferred) — treated as "play until stop", matched with a short repeat/rearm
         // window since GIP rumble packets are one-shot with an explicit duration, not a
@@ -124,8 +129,23 @@ class GipBridgeService : Service() {
                 pendingRumbleStop = null
                 // 0.16: both main motors (strong->left, weak->right), long duration (0xFF tens)
                 sendRumble(this@GipSession, strongPercent, weakPercent, 2550, GipMotor.LEFT or GipMotor.RIGHT)
+                rumbleRefresh?.let { mainHandler.removeCallbacks(it) }
+                val giveUpAt = SystemClock.elapsedRealtime() + RUMBLE_MAX_MS
+                val refresh = object : Runnable {
+                    override fun run() {
+                        if (SystemClock.elapsedRealtime() >= giveUpAt) {
+                            sendRumble(this@GipSession, 0, 0, 0, GipMotor.LEFT or GipMotor.RIGHT)
+                            return
+                        }
+                        sendRumble(this@GipSession, strongPercent, weakPercent, 2550, GipMotor.LEFT or GipMotor.RIGHT)
+                        mainHandler.postDelayed(this, RUMBLE_REFRESH_MS)
+                    }
+                }
+                rumbleRefresh = refresh
+                mainHandler.postDelayed(refresh, RUMBLE_REFRESH_MS)
             }
             override fun onRumbleStop() {
+                rumbleRefresh?.let { mainHandler.removeCallbacks(it) }
                 pendingRumbleStop?.let { mainHandler.removeCallbacks(it) }
                 val stop = Runnable {
                     sendRumble(this@GipSession, 0, 0, 0, GipMotor.LEFT or GipMotor.RIGHT)
