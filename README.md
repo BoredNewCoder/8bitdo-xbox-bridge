@@ -19,6 +19,8 @@ wireless headset's Lightspeed USB dongle, no G HUB required.
 
 **RetroArch tip:** RetroArch 1.22.2 on the Shield ignores a controller first used after a game is already running. Start the game with the controller you will play with.
 
+**v0.21:** the in-app Test Rumble button works again (it was being blocked by Android). `scripts/start_shizuku.ps1` now takes `-ShieldIp` (or the `SHIELD_IP` variable).
+
 ## Why this exists
 
 This controller is licensed as an official Xbox accessory, which means it speaks

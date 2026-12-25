@@ -523,6 +523,8 @@ class GipBridgeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // A plug-in while the service is already running arrives here (from UsbAttachActivity).
         if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) usbAttachReceiver.onReceive(this, intent)
+        // The Settings button starts us directly: the app itself lacks DUMP, so its broadcast was dropped.
+        if (intent?.action == ACTION_TEST_RUMBLE) testRumbleReceiver.onReceive(this, intent)
         return START_STICKY
     }
 

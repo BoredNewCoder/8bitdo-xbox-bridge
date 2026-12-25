@@ -152,7 +152,7 @@ class SettingsActivity : Activity() {
             text = "Test Rumble"
             isFocusableInTouchMode = true
             setOnClickListener {
-                sendBroadcast(android.content.Intent("com.vanzetta.gipbridge.TEST_RUMBLE").setPackage(packageName))
+                startService(android.content.Intent(this@SettingsActivity, GipBridgeService::class.java).setAction("com.vanzetta.gipbridge.TEST_RUMBLE"))
                 Toast.makeText(this@SettingsActivity, "Sent test rumble — should buzz for 1s", Toast.LENGTH_SHORT).show()
             }
         })
